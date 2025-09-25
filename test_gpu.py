@@ -95,7 +95,7 @@ def main():
     
     # Generate test data
     print("Generating test data...")
-    data = generate_test_data(n_timesteps=2000, n_features=100)
+    data = generate_test_data(n_timesteps=20000, n_features=200)
     print(f"Generated data with shape: {data.shape}")
     print()
     
