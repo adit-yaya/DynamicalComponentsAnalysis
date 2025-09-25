@@ -77,10 +77,10 @@ def test_covariance_performance():
         print("TESTING GPU VERSION")
         print("-" * 40)
         
-        # Test with automatic device detection
+        # Test with GPU device
         start_time = time.time()
         cross_cov_gpu = calc_cross_cov_mats_from_data_torch(
-            data, T, device='auto', method='toeplitzify'
+            data, T, device='cuda', method='toeplitzify'
         )
         gpu_time = time.time() - start_time
         print(f"GPU time: {gpu_time:.3f} seconds")
@@ -117,7 +117,7 @@ def test_covariance_performance():
         
         start_time = time.time()
         cross_cov_torch_input = calc_cross_cov_mats_from_data(
-            data_torch, T, use_torch=True, device='auto', method='toeplitzify'
+            data_torch, T, use_torch=True, device='cuda', method='toeplitzify'
         )
         torch_input_time = time.time() - start_time
         

@@ -6,7 +6,7 @@ import logging
 logger = logging.getLogger(__name__)
 
 
-def get_device(device=None):
+def get_device(device=None, data_size=None, min_gpu_threshold=1000):
     """Get the appropriate device for computation.
     
     Parameters
@@ -14,6 +14,10 @@ def get_device(device=None):
     device : str, torch.device, or None
         Desired device. If None, will automatically select the best available device.
         Can be 'cpu', 'cuda', 'cuda:0', etc., or 'auto' for automatic selection.
+    data_size : int, optional
+        Size of data (e.g., num_samples * num_features). Used for smart device selection.
+    min_gpu_threshold : int
+        Minimum data size to recommend GPU usage.
         
     Returns
     -------
@@ -22,9 +26,15 @@ def get_device(device=None):
     """
     if device is None or device == 'auto':
         if torch.cuda.is_available():
-            device = torch.cuda.current_device()
-            logger.info(f"GPU detected. Using device: cuda:{device}")
-            return torch.device(f'cuda:{device}')
+            gpu_device = torch.cuda.current_device()
+            
+            # Smart device selection based on data size
+            if data_size is not None and data_size < min_gpu_threshold:
+                logger.info(f"Small data size ({data_size}). Using CPU for better performance.")
+                return torch.device('cpu')
+            
+            logger.info(f"GPU detected. Using device: cuda:{gpu_device}")
+            return torch.device(f'cuda:{gpu_device}')
         else:
             logger.info("No GPU detected. Using CPU.")
             return torch.device('cpu')
@@ -68,7 +78,7 @@ def ensure_tensor(data, device=None, dtype=None, **kwargs):
     data : array-like
         Data to convert to tensor.
     device : torch.device or str, optional
-        Target device.
+        Target device. If 'auto', will be resolved to actual device.
     dtype : torch.dtype, optional
         Target dtype.
     **kwargs
@@ -79,6 +89,13 @@ def ensure_tensor(data, device=None, dtype=None, **kwargs):
     torch.Tensor
         Tensor on the specified device with specified dtype.
     """
+    # Resolve device if it's 'auto'
+    if device is not None:
+        if isinstance(device, str) and device == 'auto':
+            device = get_device('auto')
+        elif isinstance(device, str):
+            device = torch.device(device)
+    
     if not isinstance(data, torch.Tensor):
         tensor = torch.tensor(data, dtype=dtype, **kwargs)
     else:

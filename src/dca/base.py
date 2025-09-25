@@ -211,8 +211,8 @@ class BaseComponentsAnalysis(object):
             self._logger.setLevel(logging.DEBUG)
         else:
             self._logger.setLevel(logging.WARNING)
-        # Auto-detect device if not specified
-        self.device = get_device(device)
+        # Auto-detect device if not specified (will be refined based on data size later)
+        self.device = device  # Store the device preference for later smart selection
         self.dtype = dtype
         self.mean_ = None
         self.rng = check_random_state(rng_or_seed)

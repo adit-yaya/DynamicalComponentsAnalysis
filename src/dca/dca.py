@@ -172,8 +172,14 @@ class DynamicalComponentsAnalysis(SingleProjectionComponentsAnalysis):
         self._logger.info('Starting cross covariance estimate.')
         if isinstance(X, list) or X.ndim == 3:
             self.mean_ = np.concatenate(X).mean(axis=0, keepdims=True)
+            total_size = sum(len(Xi) * Xi.shape[1] for Xi in X) if isinstance(X, list) else X.shape[0] * X.shape[1] * X.shape[2]
         else:
             self.mean_ = X.mean(axis=0, keepdims=True)
+            total_size = X.shape[0] * X.shape[1]
+        
+        # Smart device selection based on data size
+        self.actual_device = get_device(self.device, data_size=total_size)
+        self._logger.info(f'Using device: {self.actual_device} for data size: {total_size}')
 
         cross_covs = calc_cross_cov_mats_from_data(X, 2 * self.T, mean=self.mean_,
                                                    chunks=self.chunk_cov_estimate,
@@ -184,13 +190,13 @@ class DynamicalComponentsAnalysis(SingleProjectionComponentsAnalysis):
                                                    logger=self._logger,
                                                    method=self.method,
                                                    use_torch=True,
-                                                   device=self.device,
+                                                   device=self.actual_device,
                                                    dtype=self.dtype)
         # cross_covs is already a torch tensor if GPU version was used
         if isinstance(cross_covs, torch.Tensor):
             self.cross_covs = cross_covs
         else:
-            self.cross_covs = torch.tensor(cross_covs, device=self.device, dtype=self.dtype)
+            self.cross_covs = torch.tensor(cross_covs, device=self.actual_device, dtype=self.dtype)
         delta_time = round((time.time() - start) / 60., 1)
         self._logger.info('Cross covariance estimate took {:0.1f} minutes.'.format(delta_time))
 
@@ -232,12 +238,12 @@ class DynamicalComponentsAnalysis(SingleProjectionComponentsAnalysis):
         V_init = init_coef(N, d, self.rng, self.init)
 
         if not isinstance(c, torch.Tensor):
-            c = torch.tensor(c, device=self.device, dtype=self.dtype)
+            c = torch.tensor(c, device=self.actual_device, dtype=self.dtype)
 
         def f_params(v_flat, requires_grad=True):
             v_flat_torch = torch.tensor(v_flat,
                                         requires_grad=requires_grad,
-                                        device=self.device,
+                                        device=self.actual_device,
                                         dtype=self.dtype)
             v_torch = v_flat_torch.reshape(N, d)
             loss = build_loss(c, d, self.ortho_lambda, self.block_toeplitz)(v_torch)

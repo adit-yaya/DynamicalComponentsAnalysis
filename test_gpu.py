@@ -60,12 +60,16 @@ def test_dca_performance(data, device='auto', verbose=True):
         verbose=verbose
     )
     
-    print(f"DCA using device: {dca.device}")
+    print(f"DCA requested device: {device}")
     
     # Time the fitting process
     start_time = time.time()
     dca.fit(data)
     fit_time = time.time() - start_time
+    
+    # Show actual device used
+    actual_device = getattr(dca, 'actual_device', dca.device)
+    print(f"DCA actual device used: {actual_device}")
     
     # Get the learned projection
     projection = dca.transform(data)
@@ -125,7 +129,31 @@ def main():
     print("=" * 60)
     auto_time, auto_score = test_dca_performance(data, device='auto', verbose=False)
     
-    print("Test completed successfully!")
+    print("TESTING DIFFERENT DATA SIZES")
+    print("=" * 60)
+    sizes = [(200, 10), (500, 20), (1000, 50), (2000, 100)]
+    
+    for n_timesteps, n_features in sizes:
+        print(f"\nTesting with {n_timesteps} timesteps, {n_features} features (size: {n_timesteps * n_features})")
+        test_data = generate_test_data(n_timesteps, n_features)
+        
+        # Test with auto device selection to see smart selection in action
+        dca_test = DynamicalComponentsAnalysis(d=3, T=8, device='auto', verbose=False)
+        start_time = time.time()
+        dca_test.fit(test_data)
+        test_time = time.time() - start_time
+        
+        actual_device = getattr(dca_test, 'actual_device', 'unknown')
+        print(f"  Auto-selected device: {actual_device}, Time: {test_time:.3f}s")
+    
+    print("\nTest completed successfully!")
+    print()
+    print("KEY INSIGHTS:")
+    print("=" * 60)
+    print("- Small datasets (< 1000 elements) automatically use CPU")
+    print("- Large datasets (> 1000 elements) automatically use GPU (if available)")
+    print("- You can override with device='cpu' or device='cuda'")
+    print("- Smart selection prevents GPU overhead on small data")
     print()
     print("USAGE EXAMPLES:")
     print("=" * 60)

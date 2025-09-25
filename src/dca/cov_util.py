@@ -269,7 +269,8 @@ def calc_chunked_cov(X, T, stride, chunks, cov_est=None, rng=None, stride_tricks
 
 
 def calc_cross_cov_mats_from_data_torch(X, T, mean=None, stride=1, device=None, dtype=None,
-                                         logger=None, method='toeplitzify'):
+                                         logger=None, method='toeplitzify', 
+                                         min_gpu_size_threshold=1000):
     """GPU-enabled version of calc_cross_cov_mats_from_data using PyTorch.
     
     Parameters
@@ -291,19 +292,41 @@ def calc_cross_cov_mats_from_data_torch(X, T, mean=None, stride=1, device=None, 
         Logger for progress messages.
     method : str
         'toeplitzify' for naive block averaging.
+    min_gpu_size_threshold : int
+        Minimum data size (timesteps * features) to use GPU. Below this, CPU is faster.
         
     Returns
     -------
     cross_cov_mats : torch.Tensor, shape (T, N, N)
         Cross-covariance matrices on the specified device.
     """
+    # First, calculate data size for smart device selection
+    if isinstance(X, list):
+        total_size = sum(len(Xi) * Xi.shape[1] for Xi in X)
+    elif hasattr(X, 'ndim') and X.ndim == 3:
+        total_size = X.shape[0] * X.shape[1] * X.shape[2]
+    else:
+        total_size = X.shape[0] * X.shape[1]
+    
+    # Resolve device string to actual device
     if device is None:
-        device = get_device('auto')
+        device = get_device('auto', data_size=total_size, min_gpu_threshold=min_gpu_size_threshold)
+    elif isinstance(device, str) and device == 'auto':
+        device = get_device('auto', data_size=total_size, min_gpu_threshold=min_gpu_size_threshold)
+    elif isinstance(device, str):
+        device = torch.device(device)
+    
     if dtype is None:
         dtype = torch.float64
-        
+    
+    # For small data, warn about potential GPU overhead
+    if total_size < min_gpu_size_threshold and device.type == 'cuda':
+        if logger is not None:
+            logger.warning(f"Data size ({total_size}) is small. GPU may be slower than CPU due to overhead.")
+            logger.warning("Consider using device='cpu' or increasing data size for GPU benefits.")
+    
     if logger is not None:
-        logger.info(f'Computing cross-covariance on device: {device}')
+        logger.info(f'Computing cross-covariance on device: {device} (data size: {total_size})')
     
     # Handle list of time series
     if isinstance(X, list) or (hasattr(X, 'ndim') and X.ndim == 3):
