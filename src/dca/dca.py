@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from .base import SingleProjectionComponentsAnalysis, ortho_reg_fn, init_coef, ObjectiveWrapper
 from .cov_util import (calc_cross_cov_mats_from_data, calc_pi_from_cross_cov_mats,
                        calc_pi_from_cross_cov_mats_block_toeplitz)
+from .device_util import get_device, ensure_tensor
 
 __all__ = ['DynamicalComponentsAnalysis',
            'DynamicalComponentsAnalysisFFT',
@@ -127,7 +128,7 @@ class DynamicalComponentsAnalysis(SingleProjectionComponentsAnalysis):
     """
     def __init__(self, d=None, T=None, init="random_ortho", n_init=1, stride=1,
                  chunk_cov_estimate=None, tol=1e-6, ortho_lambda=10., verbose=False,
-                 block_toeplitz=None, method='toeplitzify', device="cpu", dtype=torch.float64,
+                 block_toeplitz=None, method='toeplitzify', device="auto", dtype=torch.float64,
                  rng_or_seed=None):
 
         super(DynamicalComponentsAnalysis,
@@ -181,8 +182,15 @@ class DynamicalComponentsAnalysis(SingleProjectionComponentsAnalysis):
                                                    regularization=regularization,
                                                    reg_ops=reg_ops,
                                                    logger=self._logger,
-                                                   method=self.method)
-        self.cross_covs = torch.tensor(cross_covs, device=self.device, dtype=self.dtype)
+                                                   method=self.method,
+                                                   use_torch=True,
+                                                   device=self.device,
+                                                   dtype=self.dtype)
+        # cross_covs is already a torch tensor if GPU version was used
+        if isinstance(cross_covs, torch.Tensor):
+            self.cross_covs = cross_covs
+        else:
+            self.cross_covs = torch.tensor(cross_covs, device=self.device, dtype=self.dtype)
         delta_time = round((time.time() - start) / 60., 1)
         self._logger.info('Cross covariance estimate took {:0.1f} minutes.'.format(delta_time))
 
@@ -287,7 +295,9 @@ class DynamicalComponentsAnalysis(SingleProjectionComponentsAnalysis):
         if T is None:
             T = self.T
         if X is None:
-            cross_covs = self.cross_covs.cpu().numpy()
+            cross_covs = self.cross_covs
+            if isinstance(cross_covs, torch.Tensor):
+                cross_covs = cross_covs.cpu().numpy()
         else:
             cross_covs = calc_cross_cov_mats_from_data(X, 2 * self.T)
         cross_covs = cross_covs[:2 * T]
@@ -303,7 +313,7 @@ def make_cepts2(X, T_pi):
     Y = torch.transpose(Y, 1, 2)
 
     # Compute the power spectral density
-    window = torch.Tensor(hann(Y.shape[-1])[np.newaxis, np.newaxis]).type(Y.dtype)
+    window = torch.tensor(hann(Y.shape[-1])[np.newaxis, np.newaxis], device=Y.device, dtype=Y.dtype)
     Yf = torch.fft.rfft(Y * window, dim=-1)
     spect = abs(Yf)**2
     spect = spect.mean(dim=1)
@@ -324,9 +334,14 @@ def pi_fft(X, proj, T_pi):
     Otherwise, behavior has not been considered.
     """
     if not isinstance(X, torch.Tensor):
-        X = torch.Tensor(X)
+        X = torch.tensor(X)
     if not isinstance(proj, torch.Tensor):
-        proj = torch.Tensor(proj)
+        proj = torch.tensor(proj)
+    
+    # Ensure both tensors are on the same device
+    device = X.device if isinstance(X, torch.Tensor) else torch.device('cpu')
+    X = X.to(device)
+    proj = proj.to(device)
     X = torch.mm(X, proj)
     Xp_tensor = X.t()
     Xp_tensor = torch.unsqueeze(Xp_tensor, -1)
@@ -356,7 +371,7 @@ class DynamicalComponentsAnalysisFFT(object):
     """
     def __init__(self, d=None, T=None, init="random_ortho", n_init=1, tol=1e-6,
                  ortho_lambda=10., verbose=False,
-                 device="cpu", dtype=torch.float64, rng_or_seed=None):
+                 device="auto", dtype=torch.float64, rng_or_seed=None):
         self.d = d
         if d > 1:
             raise ValueError('DCAFFT is only defined for d=1.')
@@ -366,7 +381,8 @@ class DynamicalComponentsAnalysisFFT(object):
         self.tol = tol
         self.ortho_lambda = ortho_lambda
         self.verbose = verbose
-        self.device = device
+        # Auto-detect device if not specified
+        self.device = get_device(device)
         self.dtype = dtype
         self.cross_covs = None
         if rng_or_seed is None:

@@ -11,6 +11,7 @@ from functools import partial
 
 import torch
 from torch.nn import functional as F
+from .device_util import get_device
 
 
 from .base import init_coef
@@ -34,9 +35,14 @@ def make_norm_power(X, T_ent):
 def ent_loss_fn(X, proj, T_ent):
     """Power spectrum entropy loss function."""
     if not isinstance(X, torch.Tensor):
-        X = torch.Tensor(X)
+        X = torch.tensor(X)
     if not isinstance(proj, torch.Tensor):
-        proj = torch.Tensor(proj)
+        proj = torch.tensor(proj)
+    
+    # Ensure both tensors are on the same device
+    device = X.device if isinstance(X, torch.Tensor) else torch.device('cpu')
+    X = X.to(device)
+    proj = proj.to(device)
     Xp = X.mm(proj)
     Xp_tensor = Xp.t()
     Xp_tensor = torch.unsqueeze(Xp_tensor, -1)
@@ -69,7 +75,7 @@ class ForecastableComponentsAnalysis(object):
 
     """
     def __init__(self, d, T, init="random_ortho", n_init=1, tol=1e-6,
-                 verbose=False, device="cpu", dtype=torch.float64,
+                 verbose=False, device="auto", dtype=torch.float64,
                  rng_or_seed=20200818):
         self.d = d
         if d > 1:
@@ -79,7 +85,8 @@ class ForecastableComponentsAnalysis(object):
         self.n_init = n_init
         self.tol = tol
         self.verbose = verbose
-        self.device = device
+        # Auto-detect device if not specified
+        self.device = get_device(device)
         self.dtype = dtype
         self.cross_covs = None
         self.rng = check_random_state(rng_or_seed)

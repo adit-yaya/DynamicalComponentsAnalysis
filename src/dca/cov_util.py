@@ -8,6 +8,7 @@ from numpy.lib.stride_tricks import as_strided
 
 from sklearn.utils.extmath import randomized_svd
 from sklearn.utils import check_random_state
+from .device_util import ensure_tensor, get_device
 
 
 logging.basicConfig()
@@ -73,6 +74,50 @@ def form_lag_matrix(X, T, stride=1, stride_tricks=True, rng=None, writeable=Fals
     return X_with_lags
 
 
+def form_lag_matrix_torch(X, T, stride=1, device=None, dtype=None):
+    """GPU-enabled version of form_lag_matrix using PyTorch.
+    
+    Parameters
+    ----------
+    X : torch.Tensor or ndarray (n_time, N)
+        Timeseries with no lags.
+    T : int
+        Number of lags.
+    stride : int
+        Stride between lagged samples.
+    device : torch.device, optional
+        Device to place the tensor on.
+    dtype : torch.dtype, optional
+        Data type for the tensor.
+        
+    Returns
+    -------
+    X_with_lags : torch.Tensor (n_lagged_time, N * T)
+        Timeseries with lags on GPU.
+    """
+    # Convert to tensor if needed
+    if not isinstance(X, torch.Tensor):
+        X = torch.tensor(X, device=device, dtype=dtype)
+    elif device is not None:
+        X = X.to(device)
+    if dtype is not None:
+        X = X.to(dtype)
+    
+    n_time, N = X.shape
+    n_lagged_samples = (n_time - T) // stride + 1
+    
+    if n_lagged_samples < 1:
+        raise ValueError(f'T is too long for a timeseries of length {n_time}.')
+    
+    # Use unfold to create lag matrix efficiently on GPU
+    # unfold(dimension, size, step) creates sliding windows
+    X_with_lags = X.transpose(0, 1).unfold(1, T, stride)  # Shape: (N, n_lagged_samples, T)
+    X_with_lags = X_with_lags.permute(1, 0, 2)  # Shape: (n_lagged_samples, N, T)
+    X_with_lags = X_with_lags.reshape(n_lagged_samples, N * T)  # Flatten spatial and temporal
+    
+    return X_with_lags
+
+
 def rectify_spectrum(cov, epsilon=1e-6, logger=None):
     """Rectify the spectrum of a covariance matrix.
 
@@ -132,6 +177,54 @@ def toeplitzify(cov, T, N, symmetrize=True):
     return cov_toep
 
 
+def toeplitzify_torch(cov, T, N, symmetrize=True):
+    """GPU-enabled version of toeplitzify using PyTorch.
+    
+    Parameters
+    ----------
+    cov : torch.Tensor (T*N, T*N)
+        Covariance matrix to make block toeplitz.
+    T : int
+        Number of blocks.
+    N : int
+        Number of features per block.
+    symmetrize : bool
+        Whether to ensure that the whole matrix is symmetric.
+        
+    Returns
+    -------
+    cov_toep : torch.Tensor (T*N, T*N)
+        Toeplitzified matrix.
+    """
+    device = cov.device
+    dtype = cov.dtype
+    cov_toep = torch.zeros((T * N, T * N), device=device, dtype=dtype)
+    
+    for delta_t in range(T):
+        # Extract blocks for averaging
+        to_avg_lower = torch.zeros((T - delta_t, N, N), device=device, dtype=dtype)
+        to_avg_upper = torch.zeros((T - delta_t, N, N), device=device, dtype=dtype)
+        
+        for i in range(T - delta_t):
+            to_avg_lower[i] = cov[(delta_t + i) * N:(delta_t + i + 1) * N, i * N:(i + 1) * N]
+            to_avg_upper[i] = cov[i * N:(i + 1) * N, (delta_t + i) * N:(delta_t + i + 1) * N]
+        
+        # Average the blocks
+        avg_lower = to_avg_lower.mean(dim=0)
+        avg_upper = to_avg_upper.mean(dim=0)
+        
+        if symmetrize:
+            avg_lower = 0.5 * (avg_lower + avg_upper.t())
+            avg_upper = avg_lower.t()
+        
+        # Fill in the blocks
+        for i in range(T - delta_t):
+            cov_toep[(delta_t + i) * N:(delta_t + i + 1) * N, i * N:(i + 1) * N] = avg_lower
+            cov_toep[i * N:(i + 1) * N, (delta_t + i) * N:(delta_t + i + 1) * N] = avg_upper
+    
+    return cov_toep
+
+
 def calc_chunked_cov(X, T, stride, chunks, cov_est=None, rng=None, stride_tricks=True):
     """Calculate an unormalized (by sample count) lagged covariance matrix
     in chunks to save memory.
@@ -175,15 +268,157 @@ def calc_chunked_cov(X, T, stride, chunks, cov_est=None, rng=None, stride_tricks
     return cov_est, n_samples
 
 
+def calc_cross_cov_mats_from_data_torch(X, T, mean=None, stride=1, device=None, dtype=None,
+                                         logger=None, method='toeplitzify'):
+    """GPU-enabled version of calc_cross_cov_mats_from_data using PyTorch.
+    
+    Parameters
+    ----------
+    X : torch.Tensor, np.ndarray, or list of arrays, shape (# time-steps, N)
+        The N-dimensional time series data from which the cross-covariance
+        matrices are computed.
+    T : int
+        The number of time lags.
+    mean : torch.Tensor or np.ndarray, optional
+        Pre-computed mean to subtract from data.
+    stride : int
+        Stride between lagged samples.
+    device : torch.device, optional
+        Device to run computation on.
+    dtype : torch.dtype, optional
+        Data type for computation.
+    logger : logger, optional
+        Logger for progress messages.
+    method : str
+        'toeplitzify' for naive block averaging.
+        
+    Returns
+    -------
+    cross_cov_mats : torch.Tensor, shape (T, N, N)
+        Cross-covariance matrices on the specified device.
+    """
+    if device is None:
+        device = get_device('auto')
+    if dtype is None:
+        dtype = torch.float64
+        
+    if logger is not None:
+        logger.info(f'Computing cross-covariance on device: {device}')
+    
+    # Handle list of time series
+    if isinstance(X, list) or (hasattr(X, 'ndim') and X.ndim == 3):
+        if isinstance(X, list):
+            # Check lengths and convert to tensors
+            for Xi in X:
+                if len(Xi) <= T:
+                    raise ValueError('T must be shorter than the length of the shortest timeseries.')
+            
+            if mean is None:
+                # Compute mean across all time series
+                all_data = torch.cat([ensure_tensor(Xi, device=device, dtype=dtype) for Xi in X], dim=0)
+                mean = all_data.mean(dim=0, keepdim=True)
+            elif not isinstance(mean, torch.Tensor):
+                mean = ensure_tensor(mean, device=device, dtype=dtype)
+            
+            # Process each time series
+            X_tensors = [ensure_tensor(Xi, device=device, dtype=dtype) - mean for Xi in X]
+            N = X_tensors[0].shape[-1]
+            
+            # Compute covariance estimate
+            cov_est = torch.zeros((N * T, N * T), device=device, dtype=dtype)
+            n_samples = 0
+            
+            for Xi in X_tensors:
+                X_with_lags = form_lag_matrix_torch(Xi, T, stride=stride, device=device, dtype=dtype)
+                cov_est += torch.mm(X_with_lags.t(), X_with_lags)
+                n_samples += len(X_with_lags)
+            
+            cov_est /= (n_samples - 1.)
+        else:
+            # Handle 3D array (batch of time series)
+            X = ensure_tensor(X, device=device, dtype=dtype)
+            batch_size, n_timesteps, N = X.shape
+            
+            for i in range(batch_size):
+                if n_timesteps <= T:
+                    raise ValueError('T must be shorter than the length of the shortest timeseries.')
+            
+            if mean is None:
+                mean = X.view(-1, N).mean(dim=0, keepdim=True)
+            elif not isinstance(mean, torch.Tensor):
+                mean = ensure_tensor(mean, device=device, dtype=dtype)
+            
+            # Process batch
+            X = X - mean.unsqueeze(0)
+            
+            cov_est = torch.zeros((N * T, N * T), device=device, dtype=dtype)
+            n_samples = 0
+            
+            for i in range(batch_size):
+                X_with_lags = form_lag_matrix_torch(X[i], T, stride=stride, device=device, dtype=dtype)
+                cov_est += torch.mm(X_with_lags.t(), X_with_lags)
+                n_samples += len(X_with_lags)
+            
+            cov_est /= (n_samples - 1.)
+    else:
+        # Handle single time series
+        X = ensure_tensor(X, device=device, dtype=dtype)
+        
+        if len(X) <= T:
+            raise ValueError('T must be shorter than the length of the timeseries.')
+        
+        if mean is None:
+            mean = X.mean(dim=0, keepdim=True)
+        elif not isinstance(mean, torch.Tensor):
+            mean = ensure_tensor(mean, device=device, dtype=dtype)
+        
+        X = X - mean
+        N = X.shape[-1]
+        
+        # Form lag matrix and compute covariance
+        X_with_lags = form_lag_matrix_torch(X, T, stride=stride, device=device, dtype=dtype)
+        
+        # Use torch.cov if available (PyTorch 1.9+), otherwise manual computation
+        if hasattr(torch, 'cov'):
+            cov_est = torch.cov(X_with_lags.t())
+        else:
+            # Manual covariance computation
+            X_centered = X_with_lags - X_with_lags.mean(dim=0, keepdim=True)
+            cov_est = torch.mm(X_centered.t(), X_centered) / (X_centered.shape[0] - 1)
+    
+    # Apply method-specific processing
+    if method == 'toeplitzify':
+        cov_est = toeplitzify_torch(cov_est, T, N)
+    else:
+        raise ValueError('Only "toeplitzify" method is supported for GPU version.')
+    
+    # Rectify spectrum (ensure positive semi-definite)
+    # For GPU, we can use eigendecomposition
+    eigenvals, eigenvecs = torch.linalg.eigh(cov_est)
+    n_neg = (eigenvals <= 0).sum().item()
+    if n_neg > 0:
+        epsilon = 1e-6
+        eigenvals = torch.clamp(eigenvals, min=epsilon)
+        cov_est = torch.mm(torch.mm(eigenvecs, torch.diag(eigenvals)), eigenvecs.t())
+        if logger is not None:
+            logger.info(f'Non-PSD matrix, {n_neg} of {eigenvals.numel()} eigenvalues were not positive.')
+    
+    # Extract cross-covariance matrices
+    cross_cov_mats = calc_cross_cov_mats_from_cov(cov_est, T, N)
+    
+    return cross_cov_mats
+
+
 def calc_cross_cov_mats_from_data(X, T, mean=None, chunks=None, stride=1,
                                   rng=None, regularization=None, reg_ops=None,
-                                  stride_tricks=True, logger=None, method='toeplitzify'):
+                                  stride_tricks=True, logger=None, method='toeplitzify',
+                                  use_torch=False, device=None, dtype=None):
     """Compute the N-by-N cross-covariance matrix, where N is the data dimensionality,
     for each time lag up to T-1.
 
     Parameters
     ----------
-    X : np.ndarray, shape (# time-steps, N)
+    X : np.ndarray or torch.Tensor, shape (# time-steps, N)
         The N-dimensional time series data from which the cross-covariance
         matrices are computed.
     T : int
@@ -210,10 +445,16 @@ def calc_cross_cov_mats_from_data(X, T, mean=None, chunks=None, stride=1,
     method : str
         'ML' for EM-based maximum likelihood block toeplitz estimation, 'toeplitzify' for naive
         block averaging.
+    use_torch : bool
+        If True, use GPU-accelerated PyTorch implementation. Default is False.
+    device : torch.device or str
+        Device for PyTorch computation (only used if use_torch=True).
+    dtype : torch.dtype
+        Data type for PyTorch computation (only used if use_torch=True).
 
     Returns
     -------
-    cross_cov_mats : np.ndarray, shape (T, N, N), float
+    cross_cov_mats : np.ndarray or torch.Tensor, shape (T, N, N), float
         Cross-covariance matrices. cross_cov_mats[dt] is the cross-covariance between
         X(t) and X(t+dt), where X(t) is an N-dimensional vector.
     """
@@ -221,6 +462,27 @@ def calc_cross_cov_mats_from_data(X, T, mean=None, chunks=None, stride=1,
         reg_ops = dict()
     if chunks is not None and regularization is not None:
         raise NotImplementedError
+    
+    # Use GPU-accelerated version if requested or if input is already a torch tensor
+    if use_torch or isinstance(X, torch.Tensor) or (isinstance(X, list) and len(X) > 0 and isinstance(X[0], torch.Tensor)):
+        # GPU version has some limitations
+        if chunks is not None:
+            if logger is not None:
+                logger.warning("GPU version doesn't support chunking, falling back to CPU")
+        elif regularization is not None:
+            if logger is not None:
+                logger.warning("GPU version doesn't support regularization, falling back to CPU")
+        elif isinstance(stride, float):
+            if logger is not None:
+                logger.warning("GPU version doesn't support fractional stride, falling back to CPU")
+        elif method != 'toeplitzify':
+            if logger is not None:
+                logger.warning("GPU version only supports 'toeplitzify' method, falling back to CPU")
+        else:
+            # All conditions met, use GPU version
+            return calc_cross_cov_mats_from_data_torch(X, T, mean=mean, stride=stride, 
+                                                       device=device, dtype=dtype, 
+                                                       logger=logger, method=method)
 
     if isinstance(X, list) or X.ndim == 3:
         for Xi in X:
@@ -314,14 +576,15 @@ def calc_cross_cov_mats_from_cov(cov, T, N):
     use_torch = isinstance(cov, torch.Tensor)
 
     if use_torch:
-        cross_cov_mats = torch.zeros((T, N, N))
+        # Preserve device and dtype from input tensor
+        cross_cov_mats = torch.zeros((T, N, N), device=cov.device, dtype=cov.dtype)
     else:
         cross_cov_mats = np.zeros((T, N, N))
 
     for delta_t in range(T):
         if use_torch:
-            to_avg_lower = torch.zeros((T - delta_t, N, N))
-            to_avg_upper = torch.zeros((T - delta_t, N, N))
+            to_avg_lower = torch.zeros((T - delta_t, N, N), device=cov.device, dtype=cov.dtype)
+            to_avg_upper = torch.zeros((T - delta_t, N, N), device=cov.device, dtype=cov.dtype)
         else:
             to_avg_lower = np.zeros((T - delta_t, N, N))
             to_avg_upper = np.zeros((T - delta_t, N, N))
