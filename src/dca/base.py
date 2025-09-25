@@ -4,6 +4,7 @@ import scipy.stats
 from sklearn.utils import check_random_state
 
 import torch
+from .device_util import get_device, ensure_tensor
 
 
 __all__ = ['BaseComponentsAnalysis',
@@ -195,7 +196,7 @@ class BaseComponentsAnalysis(object):
         T used for last cross covariance estimation.
     """
     def __init__(self, T=None, init="random_ortho", n_init=1, stride=1,
-                 chunk_cov_estimate=None, tol=1e-6, verbose=False, device="cpu",
+                 chunk_cov_estimate=None, tol=1e-6, verbose=False, device="auto",
                  dtype=torch.float64, rng_or_seed=None):
         self.T = T
         self.T_fit = None
@@ -210,7 +211,8 @@ class BaseComponentsAnalysis(object):
             self._logger.setLevel(logging.DEBUG)
         else:
             self._logger.setLevel(logging.WARNING)
-        self.device = device
+        # Auto-detect device if not specified
+        self.device = get_device(device)
         self.dtype = dtype
         self.mean_ = None
         self.rng = check_random_state(rng_or_seed)
@@ -309,7 +311,7 @@ class SingleProjectionComponentsAnalysis(BaseComponentsAnalysis):
         Projection matrix from fit.
     """
     def __init__(self, d=None, T=None, init="random_ortho", n_init=1, stride=1,
-                 chunk_cov_estimate=None, tol=1e-6, verbose=False, device="cpu",
+                 chunk_cov_estimate=None, tol=1e-6, verbose=False, device="auto",
                  dtype=torch.float64, rng_or_seed=None):
 
         super(SingleProjectionComponentsAnalysis,
